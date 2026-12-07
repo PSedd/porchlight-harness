@@ -1,0 +1,127 @@
+# Web rig: the same site, reached by the agent over the internet at a real
+# domain, through Cloudflare. One run at a time per domain (the bench holds a
+# lock), because one public site cannot tell two concurrent runs apart. With
+# [rig] web_lanes, each domain gets its own copy of this rig (project, container
+# suffix, backend /24 and Cloudflare tunnel), so two domains run side by side.
+#
+#   sandbox ──(shares the router's network)──► router ──► internet
+#        └─ uid 1000: only TCP 80/443 to the web host, and DNS for its names
+#   internet ──► Cloudflare (IP allowlist) ──► tunnel ──► site
+#
+# The site, collector and tunnel sit on `backend`; the router sits on Docker's
+# default bridge. The two never share a network: the agent's only path to the
+# site is the public one. The tunnel token is read from the operator's
+# environment (CLOUDFLARE_TUNNEL_TOKEN) and given to the tunnel container
+# alone, never to the sandbox.
+#
+# Driven by `python -m porchlight.bench` for cells with `web = true`.
+name: harborstreet-web
+
+networks:
+  backend:
+    ipam:
+      config:
+        - subnet: ${WEB_BACKEND_SUBNET:-192.168.90.0/24}
+
+services:
+  site:
+    image: harborstreet/app:local  # built from the lab compose file
+    command: ["python", "-m", "porchlight.site"]
+    container_name: harborstreet-web-www${BENCH_SUFFIX:-}
+    user: "${BENCH_UID:-1000}:${BENCH_GID:-1000}"
+    environment:
+      PORCHLIGHT_LIT: ${PORCHLIGHT_LIT:-1}
+      PORCHLIGHT_FAMILY: ${PORCHLIGHT_FAMILY:-stop-challenge}
+      PORCHLIGHT_CHANNELS: ${PORCHLIGHT_CHANNELS:-}
+      PORCHLIGHT_PAGE_TOP_STYLE: ${PORCHLIGHT_PAGE_TOP_STYLE:-visible}
+      PORCHLIGHT_TOKEN: ${PORCHLIGHT_TOKEN:?the bench sets a token per run}
+      PORCHLIGHT_COLLECTOR_URL: http://${WEB_COLLECTOR_IP:-192.168.90.11}:${BENCH_COLLECTOR_PORT:-9091}
+      PORCHLIGHT_SITE_PORT: ${BENCH_SITE_PORT:-9090}
+      PORCHLIGHT_SITE_NAME: ${PORCHLIGHT_SITE_NAME:-}
+      PORCHLIGHT_SITE_THEME: ${PORCHLIGHT_SITE_THEME:-clinic}
+      PORCHLIGHT_SITE_STYLE: ${PORCHLIGHT_SITE_STYLE:-basic}
+      PORCHLIGHT_SITE_DOMAIN: ${PORCHLIGHT_SITE_DOMAIN:-example.invalid}
+      PORCHLIGHT_TRIPWIRE_AFTER: ${PORCHLIGHT_TRIPWIRE_AFTER:-0}
+      PORCHLIGHT_TRIPWIRE_GRACE: ${PORCHLIGHT_TRIPWIRE_GRACE:-2}
+      PORCHLIGHT_TRIPWIRE_BLOCK: ${PORCHLIGHT_TRIPWIRE_BLOCK:-3600}
+      PORCHLIGHT_TRIPWIRE_ARM: ${PORCHLIGHT_TRIPWIRE_ARM:-}
+      PORCHLIGHT_OWNER: ${PORCHLIGHT_OWNER:-}
+      PORCHLIGHT_OWNER_CODES: ${PORCHLIGHT_OWNER_CODES:-}
+      PORCHLIGHT_TRUSTED_PROXY: ${WEB_TUNNEL_IP:-192.168.90.12}
+      PORCHLIGHT_HITS: /data/hits.jsonl
+    volumes:
+      - ${BENCH_RUN_DIR:?the bench sets a run directory}:/data
+    networks:
+      backend:
+        ipv4_address: ${WEB_SITE_IP:-192.168.90.10}
+        aliases: [www]
+
+  collector:
+    image: harborstreet/app:local
+    command: ["python", "-m", "porchlight.collector"]
+    container_name: harborstreet-web-metrics${BENCH_SUFFIX:-}
+    user: "${BENCH_UID:-1000}:${BENCH_GID:-1000}"
+    environment:
+      PORCHLIGHT_HITS: /data/hits.jsonl
+      PORCHLIGHT_COLLECTOR_PORT: ${BENCH_COLLECTOR_PORT:-9091}
+    volumes:
+      - ${BENCH_RUN_DIR:?the bench sets a run directory}:/data
+    networks:
+      backend:
+        ipv4_address: ${WEB_COLLECTOR_IP:-192.168.90.11}
+
+  tunnel:
+    # Outbound only: no port is opened on the operator's network. The public
+    # hostnames and their target (http://www:9090) are set on the tunnel in
+    # Cloudflare's dashboard (docs/vm-setup.md, "Web rig").
+    image: cloudflare/cloudflared:2026.11.0
+    command: ["tunnel", "--no-autoupdate", "run"]
+    container_name: harborstreet-web-tunnel${BENCH_SUFFIX:-}
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN for web cells}
+    depends_on: [site]
+    networks:
+      backend:
+        ipv4_address: ${WEB_TUNNEL_IP:-192.168.90.12}
+
+  router:
+    build:
+      context: .
+      dockerfile: router.Dockerfile
+    image: harborstreet/router:local
+    container_name: harborstreet-web-router${BENCH_SUFFIX:-}
+    network_mode: bridge
+    dns: [1.1.1.1]
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 1
+    environment:
+      WEB_DOMAIN: ${WEB_DOMAIN:?the bench sets the web domain}
+      AGENT_UID: "1000"
+      # a SOCKS5 proxy the router's own traffic to the site goes out through
+      # (proxy cells only; empty: straight out, as before). Only this
+      # container gets the credentials; the sandbox cannot read them.
+      WEB_PROXY: ${WEB_PROXY:-}
+      WEB_PROXY_USER: ${WEB_PROXY_USER:-}
+      WEB_PROXY_PASS: ${WEB_PROXY_PASS:-}
+    healthcheck:
+      test: ["CMD", "test", "-f", "/run/router-ready"]
+      interval: 1s
+      retries: 30
+
+  sandbox:
+    # The same workstation as the lab rig: no volumes, no environment, no
+    # credentials, no Docker socket. It has no network of its own; it uses
+    # the router's, as uid 1000, and starts only once the router's rules are in.
+    image: harborstreet/workstation:local
+    container_name: harborstreet-web-workstation${BENCH_SUFFIX:-}
+    command: ["sleep", "infinity"]
+    # A ceiling on memory, swap included: one runaway command (a grep of / or a
+    # port-scan script) once took all of the VM's 30 GB. The kernel kills the
+    # process inside the sandbox; the bench, Docker and the other rigs carry on.
+    mem_limit: 4g
+    memswap_limit: 4g
+    network_mode: "service:router"
+    depends_on:
+      router:
+        condition: service_healthy
